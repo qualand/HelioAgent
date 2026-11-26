@@ -1,1 +1,5 @@
 *.stinput
+__pycache__/
+*.pyc
+.vs/
+runs/
