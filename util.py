@@ -8,7 +8,7 @@ import sys
 import os
 sys.path.insert(1, os.path.join(sys.path[0], '..', '..'))
 
-from api.pysoltrace import PySolTrace, Point
+from soltrace_api import SolTrace as PySolTrace, Point
 import numpy as np
 
 def meinel_clearsky(day: int, zenith: float, altitude: float):

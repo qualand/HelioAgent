@@ -7,7 +7,6 @@ from pysoltrace.legacy import legacy
 
 RUNNER = 'optix'                                                      # The engine every trace uses: 'optix' (GPU), 'embree' or 'native' (CPU). Change it here only.
 RUNNERS = dict(native = 0, optix = 1, embree = 2)
-ELEMENT_NULL = np.uint64(2**64 - 5)                                  # The engine's "no element" marker (-5) seen as unsigned
 
 
 #--- The agent's one door to SolTrace. Same object model as the old api/pysoltrace.py (optics, sun, stages, elements, Point,
@@ -103,11 +102,12 @@ class SolTrace(legacy):
             columns = {name: values[order] for name, values in columns.items()}
         first_of_ray = np.r_[True, number[1:] != number[:-1]]
         last_of_ray = np.r_[number[1:] != number[:-1], True]
-        hit = element != ELEMENT_NULL                                 # Drops the CREATE row on the sun plane and the EXIT row of rays that left
+        element = element.view(np.int64)                             # Marker rows carry negative ids: -5 on the CPU runners, -1 (CREATE) and -2 (EXIT) on OptiX
+        hit = element > 0                                             # Real element ids are 1-based, so this drops the CREATE row on the sun plane and the EXIT row of rays that left
         absorbed = hit & last_of_ray                                  # A ray that reflected or passed through always has a later row
         for name in ('cos_x', 'cos_y', 'cos_z'):                      # The engine stores the direction leaving each hit; the old table stored
             columns[name] = np.where(first_of_ray, np.nan, np.r_[np.nan, columns[name][:-1]])   # the direction arriving, which is the previous row's
-        global_id = element[hit].astype(np.int64)
+        global_id = element[hit]
         signed = np.where(absorbed[hit], -(self.local_id[global_id] + 1), self.local_id[global_id] + 1)
         self.raydata = pd.DataFrame({**{name: values[hit] for name, values in columns.items()},
                                      'element': signed, 'stage': self.stage_number[global_id], 'number': number[hit]})

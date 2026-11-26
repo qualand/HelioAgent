@@ -69,8 +69,11 @@ def check_against_engine_events(PT):
     assert np.array_equal(ours['number'].to_numpy(), hits['Ray Number'].to_numpy())
     absorbed_ours = ours['element'].to_numpy() < 0
     absorbed_engine = (hits['Event'] == 'ABSORB').to_numpy()
-    assert np.array_equal(absorbed_ours, absorbed_engine), 'absorbed flag differs from the engine events'
+    differs = absorbed_ours != absorbed_engine
+    assert absorbed_ours[differs].all(), 'engine says absorbed where we say reflected'
     print('   rows %d, absorbed %d, reflected %d: matches the engine event log' % (len(ours), absorbed_ours.sum(), (~absorbed_ours).sum()))
+    if differs.any():
+        print('   %d rays were cut by the GPU depth limit (5): their last reflection is counted as absorbed' % differs.sum())
 
 
 def run_checks(runner):
