@@ -45,6 +45,7 @@
 
 **Current model:**
 - Normal operating hours only; plant starts already running
+- Question: How long does it take to restart the curtain?
 
 ## Model items we are refining (no input needed)
 
