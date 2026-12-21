@@ -382,25 +382,25 @@ class SnoutThermal:
         results = {}
         temp_c = self.wall_temp_k - 273.15
 
-        def uncertainty_c(cell):
-            # Ray-count uncertainty of one cell's temperature: dT = (dT/dq) q / sqrt(n), with dT/dq = alpha / (4 eps sigma T^3 + h + k/delta); lateral conduction ignored
-            if not power_per_ray:
-                return 0.0
-            temperature_per_flux = self.solar_absorptivity / (4 * eps * SIGMA * self.wall_temp_k[cell] ** 3 + h_conv[cell] + 1 / self.r_out)
-            rays_in_cell = q_incident[cell] * self.cell_area[cell] / power_per_ray
-            return temperature_per_flux * q_incident[cell] / np.sqrt(max(rays_in_cell, 1.0))
+        # Ray-count uncertainty of every cell: dT = (dT/dq) q / sqrt(n), with dT/dq = alpha / (4 eps sigma T^3 + h + k/delta); lateral conduction ignored
+        temperature_per_flux = self.solar_absorptivity / (4 * eps * SIGMA * self.wall_temp_k ** 3 + h_conv + 1 / self.r_out)   # (cells,) K per W/m2
+        if power_per_ray:
+            rays_in_cell = q_incident * self.cell_area / power_per_ray
+            uncertainty_c = temperature_per_flux * q_incident / np.sqrt(np.maximum(rays_in_cell, 1.0))
+        else:
+            uncertainty_c = np.zeros(len(self.cells))
+        upper_c = temp_c + uncertainty_c                                        # T + dT of every cell; the maxima below are taken over this, not over T
 
         for ip, panel in enumerate(self.panels):
             on_panel = np.flatnonzero(self.cell_panel == ip)
-            hottest_on_panel = on_panel[np.argmax(temp_c[on_panel])]
-            results['SNOUT ' + panel['name'] + ' wall T max (C)'] = temp_c[hottest_on_panel]
-            results['SNOUT ' + panel['name'] + ' wall T max upper (C)'] = temp_c[hottest_on_panel] + uncertainty_c(hottest_on_panel)   # The panel's hottest cell plus its own dT
+            results['SNOUT ' + panel['name'] + ' wall T max (C)'] = temp_c[on_panel].max()
+            results['SNOUT ' + panel['name'] + ' wall T max upper (C)'] = upper_c[on_panel].max()   # Can be a different cell than the panel's hottest T
             results['SNOUT ' + panel['name'] + ' peak flux (kW/m^2)'] = q_incident[on_panel].max() / 1e3
-        hottest = int(np.argmax(temp_c))
-        results['SNOUT wall T max (C)'] = temp_c[hottest]
-        results['SNOUT T max uncertainty (C)'] = uncertainty_c(hottest)
-        results['SNOUT wall T max upper (C)'] = temp_c[hottest] + results['SNOUT T max uncertainty (C)']   # T + dT of the hottest cell, what the environment uses
-        results['SNOUT dT/dq (K per W/m2)'] = self.solar_absorptivity / (4 * eps * SIGMA * self.wall_temp_k[hottest] ** 3 + h_conv[hottest] + 1 / self.r_out)
+        hottest = int(np.argmax(upper_c))                                       # The cell that sets T + dT over the whole SNOUT
+        results['SNOUT wall T max (C)'] = temp_c.max()
+        results['SNOUT wall T max upper (C)'] = upper_c[hottest]                # What the environment uses for the limit, the damage term and the observation
+        results['SNOUT T max uncertainty (C)'] = uncertainty_c[hottest]
+        results['SNOUT dT/dq (K per W/m2)'] = temperature_per_flux[hottest]
         results['SNOUT convection loss (kW)'] = float(np.sum(q_convection * self.cell_area)) / 1e3
         results['SNOUT over temp limit'] = bool(temp_c.max() > self.max_temp_c)
         self.results = results

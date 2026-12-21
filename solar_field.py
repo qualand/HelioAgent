@@ -171,7 +171,7 @@ def process_soltrace_results(PT, field_area, flux_bins_x = 25, flux_bins_y = 25)
     results['Shadowing and cosine efficiency (%)'] = rays_in / PT.sunstats['nsunrays'] * sun_box_area / field_area * 100.0
     results['Blocking efficiency (%)'] = (1.0 - blocked / (rays_in - absorbed_by_mirrors)) * 100.0
     results['Reflection and attenuation efficiency (%)'] = (rays_in - absorbed_by_mirrors) / rays_in * 100.0
-    results['Intercept efficiency (%)'] = receiver_in / rays_out * 100.0
-    results['Absorption efficiency (%)'] = receiver_absorbed / receiver_in * 100.0
-    results['Field efficiency w/o receiver (%)'] = results['Field efficiency (%)'] / results['Absorption efficiency (%)'] * 100.0
+    results['Intercept efficiency (%)'] = receiver_in / rays_out * 100.0 if rays_out else 0.0
+    results['Absorption efficiency (%)'] = receiver_absorbed / receiver_in * 100.0 if receiver_in else 0.0
+    results['Field efficiency w/o receiver (%)'] = results['Field efficiency (%)'] / results['Absorption efficiency (%)'] * 100.0 if receiver_in else 0.0
     return results

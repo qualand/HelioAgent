@@ -25,7 +25,8 @@ def parse_args():
     p.add_argument('--gamma', type = float, default = 0.9, help = 'credit horizon ~10 steps = 50 min, the SNOUT thermal lag; the optics responds within one step')
     p.add_argument('--lam', type = float, default = 0.9)
     p.add_argument('--clip', type = float, default = 0.2)
-    p.add_argument('--ent-coef', type = float, default = 0.03, help = 'entropy bonus; 0.01 let the policy freeze in 30 updates with the local credit (night_04)')
+    p.add_argument('--ent-coef', type = float, default = 0.03, help = 'entropy coefficient c2; 0.01 let the policy freeze in 30 updates with the local credit (night_04)')
+    p.add_argument('--ent-coef-final', type = float, default = None, help = 'c2 at --total-steps, reached by linear decay from --ent-coef; None = constant. 0.005 takes the entropy from 0.35 to below 0.1, so sampled and most-probable actions agree')
     p.add_argument('--vf-coef', type = float, default = 0.5)
     p.add_argument('--max-grad-norm', type = float, default = 0.5)
     p.add_argument('--local-coef', type = float, default = 0.5, help = 'weight of the per-heliostat credit in the advantage; 1.0 let it override the shared reward (night_04), 0 = shared advantage only')
@@ -34,12 +35,34 @@ def parse_args():
     p.add_argument('--dt-min', type = float, default = 5.0)
     p.add_argument('--wall-limit', type = float, default = 1200.0, help = 'C; the episode ends with the shutdown penalty above it (receiver walls and SNOUT). night_08 used 1500 to train without the SNOUT constraint')
     p.add_argument('--nray', type = float, default = 1e6, help = 'rays per trace; on the 5 cm mesh the SNOUT maximum reads +30 C of noise at 5e5 and +20 C at 1e6 (snout_mesh_convergence.py)')
-    p.add_argument('--episode-minutes', type = int, default = 120, help = '2 h of regular operation; day, start time and start aiming come from AimingEnv.reset')
+    p.add_argument('--episode-minutes', type = int, default = 120, help = '2 h of regular operation; day, weather year and start time come from AimingEnv.reset')
+    p.add_argument('--start', default = 'by_time', choices = ['by_time', 'standby', 'center', 'mixed'], help = 'first aiming of every episode: by_time = from standby with a cold SNOUT when the episode begins the day, all on the center at steady state when it starts later (AimingEnv.reset); standby (gpu_03, gpu_04) or center (gpu_02) force one; mixed = one of the two at random')
     p.add_argument('--seed', type = int, default = 0)
     p.add_argument('--out', default = 'runs/ppo')
     p.add_argument('--checkpoint-every', type = int, default = 10, help = 'updates between checkpoints')
-    p.add_argument('--resume', default = '', help = 'checkpoint to continue from')
+    p.add_argument('--resume', default = '', help = 'checkpoint to continue from: same observation, optimizer and step count carried on')
+    p.add_argument('--init-from', default = '', help = 'checkpoint to start from with a fresh optimizer and step count; layers that grew (new observation features) keep the old weights and get zeros for the new inputs')
     return p.parse_args()
+
+
+#--- Copy a saved policy into a model whose observation may have grown: equal shapes are copied, a larger tensor takes the old block and zeros
+#    elsewhere. New plant features sit at the end of the observation (AimingEnv._obs), so the zero columns are theirs and the network starts
+#    out behaving exactly as the checkpoint did
+def load_matching(policy, saved):
+    own = policy.state_dict()
+    resized = []
+    for name, tensor in saved.items():
+        if name not in own:
+            continue
+        if tensor.shape == own[name].shape:
+            own[name].copy_(tensor)
+        else:
+            block = tuple(slice(0, min(a, b)) for a, b in zip(own[name].shape, tensor.shape))
+            own[name].zero_()
+            own[name][block] = tensor[block]
+            resized.append(f'{name} {tuple(tensor.shape)} -> {tuple(own[name].shape)}')
+    policy.load_state_dict(own)
+    return resized
 
 
 #--- Running standard deviation of the discounted return, used to scale the rewards the critic sees (as in SB3's VecNormalize).
@@ -90,7 +113,7 @@ def main():
     #--- Environments: one process each, every one builds its own field
     env_kwargs = dict(dt_min = args.dt_min, nray = args.nray, episode_minutes = args.episode_minutes, wall_limit_c = args.wall_limit, trace_seed = None)
     print(f'starting {args.n_envs} environments (each builds its own field)...', flush = True)
-    envs = ParallelEnvs(args.n_envs, env_kwargs, reset_kwargs = {}, seed = args.seed)
+    envs = ParallelEnvs(args.n_envs, env_kwargs, reset_kwargs = dict(start = args.start), seed = args.seed)
     obs_dim = envs.obs.shape[1]
     n_plant = obs_dim - MIRROR_FEATURES * envs.n_heliostats
     print(f'ready: {envs.n_heliostats} heliostats, {envs.n_points} actions each (menu points + standby), observation {obs_dim}', flush = True)
@@ -109,6 +132,13 @@ def main():
             group['lr'] = args.lr                                                # The saved optimizer carries the old learning rate; --lr on the command line wins
         update, steps_done = state['update'], state['steps']
         print(f'resumed from {args.resume} at update {update}, {steps_done} steps, learning rate {args.lr:g}, entropy coefficient {args.ent_coef:g}')
+    elif args.init_from:
+        state = torch.load(args.init_from, map_location = device, weights_only = False)
+        resized = load_matching(policy, state['policy'])
+        untrained = sorted({name.split('.')[0] for name, _ in policy.named_parameters() if name not in state['policy']})
+        print(f'weights from {args.init_from} (trained {state["steps"]} steps); fresh optimizer, step count from 0' + (', resized: ' + ', '.join(resized) if resized else '')
+              + (', not in the checkpoint, starts untrained: ' + ', '.join(untrained) if untrained else ''))
+    policy.two_heads.fill_(1.0)                                                  # Training uses the second head in the steps where the flow cannot run (policy_network.HeliostatPolicy)
 
     #--- Logging: log.csv (one row per update) and tensorboard if installed
     try:
@@ -118,9 +148,10 @@ def main():
         writer = None
     log_file = open(os.path.join(args.out, 'log.csv'), 'a', newline = '')
     log = csv.writer(log_file)
-    logged_terms = ('optical_efficiency', 'thermal_efficiency', 'motor_travel', 'snout_margin', 'standby_fraction', 'wall_max_c', 'snout_wall_max_c', 'intercept')   # Means over the steps of each update
+    logged_terms = ('optical_efficiency', 'thermal_efficiency', 'efficiency_product', 'aim_move', 'snout_damage', 'motor_travel', 'standby_fraction',
+                    'wall_max_c', 'snout_wall_max_c', 'snout_wall_max_uncertainty_c', 'intercept', 'dni_w_m2', 'receiver_on', 'curtain_off', 'exposure_damage')   # Means over the steps of each update
     if log_file.tell() == 0:
-        log.writerow(['update', 'steps', 'seconds', 'reward_mean', 'episode_return', 'episode_steps', 'shutdowns', *logged_terms, 'policy_loss', 'value_loss', 'entropy', 'approx_kl'])
+        log.writerow(['update', 'steps', 'seconds', 'reward_mean', 'episode_return', 'episode_steps', 'shutdowns', 'exposures', *logged_terms, 'policy_loss', 'value_loss', 'entropy', 'approx_kl', 'ent_coef', 'standby_stopped'])
 
     obs = torch.as_tensor(envs.obs, dtype = torch.float32, device = device)
     hidden = policy.initial_hidden(args.n_envs, device)
@@ -140,7 +171,8 @@ def main():
         buf_val, buf_rew, buf_done = np.zeros((T, B), np.float32), np.zeros((T, B), np.float32), np.zeros((T, B), np.float32)
         buf_local = np.zeros((T, B, envs.n_heliostats), np.float32)                 # Per-heliostat credit of every step
         hidden0 = hidden.clone()                                                     # Memory at the start of the batch, re-run during the update
-        term_sums, shutdowns = {}, 0
+        term_sums, shutdowns, exposures = {}, 0, 0
+        parked_stopped, stopped_steps = 0.0, 0.0                                     # Mirrors on standby in the steps with the flow stopped, and how many such steps
         for t in range(T):
             action, log_prob, value, hidden = policy.act(obs, hidden, mask)
             buf_obs[t], buf_act[t], buf_logp[t], buf_mask[t], buf_val[t] = obs, action, log_prob, mask, value.cpu().numpy()
@@ -154,10 +186,13 @@ def main():
                     episode_returns.append(running_return[k]); running_return[k] = 0.0
                     episode_steps.append(running_steps[k]); running_steps[k] = 0
                     shutdowns += infos[k]['why'] == 'wall_over_temp'                  # Episodes this update that ended with a wall over the limit
+                    exposures += infos[k]['why'] == 'back_wall_over_temp'             # ... or with the bare back wall over it (curtain off, mirrors not parked)
             buf_local[t] = np.stack([info['heliostat_credit'] for info in infos])
             for info in infos:
                 for key in logged_terms:
                     term_sums[key] = term_sums.get(key, 0.0) + info[key]
+                parked_stopped += info['standby_fraction'] * info['curtain_off']
+                stopped_steps += info['curtain_off']
             obs = torch.as_tensor(next_obs, dtype = torch.float32, device = device)
             mask = torch.as_tensor(1.0 - dones, dtype = torch.float32, device = device)   # Wipe the memory where an episode ended
 
@@ -172,6 +207,8 @@ def main():
         local = torch.as_tensor(local / (local.std() + 1e-8), device = device)
         advantages_mirror = advantages.unsqueeze(2) + args.local_coef * local        # (T, B, n)
         steps_done += T * B
+        progress = min(steps_done / args.total_steps, 1.0)
+        ent_coef = args.ent_coef if args.ent_coef_final is None else args.ent_coef + (args.ent_coef_final - args.ent_coef) * progress   # c2 of this update
 
         #--- Update: a few epochs of clipped policy gradient, minibatches of whole sequences, one ratio per mirror
         stats = dict(policy_loss = 0.0, value_loss = 0.0, entropy = 0.0, approx_kl = 0.0)
@@ -184,7 +221,7 @@ def main():
                 adv = advantages_mirror[:, idx]                                     # (T, b, n)
                 policy_loss = -torch.min(ratio * adv, torch.clamp(ratio, 1 - args.clip, 1 + args.clip) * adv).mean()
                 value_loss = 0.5 * (new_values - returns[:, idx]).pow(2).mean()
-                loss = policy_loss + args.vf_coef * value_loss - args.ent_coef * entropy.mean()
+                loss = policy_loss + args.vf_coef * value_loss - ent_coef * entropy.mean()
                 optimizer.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(actor_params, args.max_grad_norm)      # Clipped separately: a large critic gradient
@@ -199,10 +236,11 @@ def main():
         #--- Log: means over the T x B steps of this update; episode return = mean of the last 20 finished episodes
         seconds = time.perf_counter() - started
         terms = {key: value / (T * B) for key, value in term_sums.items()}
+        standby_stopped = parked_stopped / max(stopped_steps, 1.0)                   # Share of the field on standby while the flow is stopped; an untrained second head gives about 1 in 16
         recent_return = float(np.mean(episode_returns[-20:])) if episode_returns else float('nan')
         recent_steps = float(np.mean(episode_steps[-20:])) if episode_steps else float('nan')
-        row = [update, steps_done, round(seconds), buf_rew.mean(), recent_return, recent_steps, shutdowns] + [terms[k] for k in logged_terms] + \
-              [stats[k] / n_batches for k in ('policy_loss', 'value_loss', 'entropy', 'approx_kl')]
+        row = [update, steps_done, round(seconds), buf_rew.mean(), recent_return, recent_steps, shutdowns, exposures] + [terms[k] for k in logged_terms] + \
+              [stats[k] / n_batches for k in ('policy_loss', 'value_loss', 'entropy', 'approx_kl')] + [ent_coef, standby_stopped]
         log.writerow([f'{v:.4f}' if isinstance(v, float) else v for v in row]); log_file.flush()
         if writer:
             writer.add_scalar('reward/step_mean', buf_rew.mean(), steps_done)
@@ -212,9 +250,10 @@ def main():
             for key in stats:
                 writer.add_scalar(f'train/{key}', stats[key] / n_batches, steps_done)
         print(f"update {update:4d}  steps {steps_done:7d}  {seconds / 60:6.1f} min  reward/step {buf_rew.mean():6.3f}  "
-              f"episode return {recent_return:7.2f} over {recent_steps:4.1f} steps  shutdowns {shutdowns:2d}  eta_opt {terms['optical_efficiency']:.3f}  "
-              f"eta_th {terms['thermal_efficiency']:.3f}  margin {terms['snout_margin']:.3f}  standby {terms['standby_fraction']:.3f}  "
-              f"snout {terms['snout_wall_max_c']:6.0f} C  entropy {stats['entropy'] / n_batches:.3f}  kl {stats['approx_kl'] / n_batches:.4f}", flush = True)
+              f"episode return {recent_return:7.2f} over {recent_steps:4.1f} steps  shutdowns {shutdowns:2d}  exposed {exposures:2d}  eta_opt {terms['optical_efficiency']:.3f}  "
+              f"eta_th {terms['thermal_efficiency']:.3f}  product {terms['efficiency_product']:.3f}  move {terms['aim_move']:.3f}  damage {terms['snout_damage']:.3f}  "
+              f"standby {terms['standby_fraction']:.3f} (flow stopped {standby_stopped:.3f})  curtain off {terms['curtain_off']:.2f}  exposure {terms['exposure_damage']:.3f}  DNI {terms['dni_w_m2']:4.0f}  snout {terms['snout_wall_max_c']:6.0f} C  "
+              f"entropy {stats['entropy'] / n_batches:.3f}  c2 {ent_coef:.4f}  kl {stats['approx_kl'] / n_batches:.4f}", flush = True)
         if update % args.checkpoint_every == 0:
             torch.save(dict(policy = policy.state_dict(), optimizer = optimizer.state_dict(), update = update, steps = steps_done,
                             positions = np.asarray(envs.positions).tolist(), n_points = envs.n_points, n_plant = n_plant, embed = args.embed, hidden = args.hidden),

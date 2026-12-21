@@ -5,7 +5,7 @@ from soltrace_api import Point
 from snout_soltrace import snout_results, panel_power_map
 from snout_thermal import SnoutThermal
 from receiver_soltrace import curtain_flux
-from receiver_thermal import ReceiverThermal
+from receiver_thermal import ReceiverThermal, BackWall
 from util import sun_position, meinel_clearsky
 
 #--- Site: G3P3 at the NSTTF, Albuquerque
@@ -15,8 +15,9 @@ ALTITUDE_KM = 1.62                       # Altitude (km), for the clear-sky mode
 STANDARD_MERIDIAN = -105.0               # Mountain Standard Time (UTC-7); NSRDB files are in standard time, no daylight saving
 
 #--- DNI source: choose here, nothing else asks
-DNI_MODEL = 'clearsky'                   # 'clearsky' (Meinel model) or 'measured' (NSRDB 5-minute file, real clouds)
-WEATHER_YEAR = 2021                      # Only for 'measured'; 2018 to 2025 available, 2021 is closest to the 8-year mean annual DNI
+DNI_MODEL = 'measured'                   # 'clearsky' (Meinel model) or 'measured' (NSRDB 5-minute files, real clouds)
+WEATHER_YEARS = (2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025)   # Only for 'measured': a training episode draws one of these years at random (AimingEnv.reset)
+WEATHER_YEAR_DEFAULT = 2021              # The year used when a script asks for none; 2021 is closest to the 8-year mean annual DNI
 WEATHER_FILE = 'NSRDB_alburquerque_weather/850562_35.08_-106.65_{year}.csv'   # NSRDB GOES 5-minute, PSM v4, nsrdb.nlr.gov data viewer
 
 
@@ -32,6 +33,7 @@ def build_field():
     PT = field.set_up_soltrace()
     field.thermal = ReceiverThermal()                                                                 # Janna's receiver model with the mass flow controller
     field.snout_thermal = SnoutThermal(field, field.snout, field.snout_panels)                        # SNOUT walls, mesh defined there
+    field.back_wall = BackWall(field.snout_thermal, field.thermal.receiver)                           # Cavity back wall while the curtain is off: Janna's wall properties
     facet_ids = [facet.id for h in field.heliostats for facet in h.get_elements()]
     field.facet_owner = np.full(max(facet_ids) + 2, -1, dtype = int)                                  # SolTrace element id + 1 -> heliostat index
     for index, h in enumerate(field.heliostats):
@@ -129,6 +131,9 @@ def heliostat_rays(PT, field, n_columns = 5, hot_band_m = 0.10):
 
 
 #--- Ray trace: one sun position in, flux and temperatures out. No decisions here.
+#    The receiver stops its own flow when the outlet stays under its minimum, and takes its restart time to bring it back (ReceiverThermal.min_outlet_c,
+#    restart_minutes): it then returns zeros, mass_flow = 0, and the light through the aperture (incident_kw) lands on the bare back wall, whose
+#    temperature then replaces Janna's wall_max_c
 def trace(PT, field, sun_az, sun_el, nray = 1e5, dni = 950, dt_s = 60.0, seed = 123):
     for h in field.heliostats:
         h.update_geometry(PT, sun_az, sun_el, verify = False)            # Point every mirror at its aim point (no facet self-check, no .stinput file: slow)
@@ -140,7 +145,11 @@ def trace(PT, field, sun_az, sun_el, nray = 1e5, dni = 950, dt_s = 60.0, seed = 
         res.update(snout_results(PT, field.snout_panels))                  # Absorbed power per SNOUT panel
 
     flux = curtain_flux(PT, field.curtain, n_height = 25, n_width = 25)   # 25 x 25 flux map on the curtain (kW/m2)
-    res.update(field.thermal.step(flux))                                   # Receiver: particle temperatures, mass flow, walls
+    res.update(field.thermal.step(flux, dt_s = dt_s))                      # Receiver: particle temperatures, mass flow, walls; zeros while the flow is stopped or coming back
+    flow_on = res['mass_flow'] > 0.0
+    res.update(field.back_wall.step(flux, flow_on, t_cavity_c = res['wall_max_c'], dt_s = dt_s))   # Flow stopped: the curtain is gone and the back wall takes the aperture flux
+    if not flow_on:
+        res['wall_max_c'] = res['back_wall_max_c']                         # The hottest cavity wall is then the back wall as followed here: the limit, the observation and the damage term see it
 
     if field.snout is not None:
         res.update(field.snout_thermal.step(snout_power_maps(PT, field), t_aperture_c = res['aperture_eff_c'], dt_s = dt_s, power_per_ray = PT.powerperray))   # SNOUT walls one step on; the cavity seen through the aperture radiates Janna's QIR
@@ -176,8 +185,8 @@ def hours_above(day, min_el):
     return 12.0 - half_day, 12.0 + half_day
 
 
-#--- DNI, clear sky: Meinel model
-def dni_clearsky(day, hour, sun_el):
+#--- DNI, clear sky: Meinel model (the year is accepted and ignored, so both sources have the same call)
+def dni_clearsky(day, hour, sun_el, year = None):
     return meinel_clearsky(day, np.radians(90.0 - sun_el), ALTITUDE_KM)
 
 #--- DNI, measured: NSRDB 5-minute file. Its clock is local standard time; solar time = standard time + 4 min per degree of longitude from the meridian + equation of time
@@ -189,7 +198,7 @@ def solar_to_standard_hour(day, solar_hour):
     return solar_hour - (4 * (LONGITUDE - STANDARD_MERIDIAN) + equation_of_time_min(day)) / 60
 
 _weather = {}
-def load_weather(year = WEATHER_YEAR):
+def load_weather(year = WEATHER_YEAR_DEFAULT):
     if year not in _weather:                                                                             # Read the file once
         table = pd.read_csv(WEATHER_FILE.format(year = year), skiprows = 2)                              # 2 metadata rows, then Year, Month, Day, Hour, Minute, Temperature, DNI, ...
         day_of_year = pd.to_datetime(dict(year = 2001, month = table.Month, day = table.Day)).dt.dayofyear   # 365-day calendar: NSRDB drops Feb 29, also in leap years
@@ -197,18 +206,18 @@ def load_weather(year = WEATHER_YEAR):
         _weather[year] = table
     return _weather[year]
 
-def dni_measured(day, hour, sun_el):
+def dni_measured(day, hour, sun_el, year = None):
     if sun_el <= 0:
         return 0.0
-    table = load_weather(WEATHER_YEAR)
+    table = load_weather(WEATHER_YEAR_DEFAULT if year is None else year)
     minute_of_year = (day - 1) * 1440 + 60 * solar_to_standard_hour(day, hour)
     return float(np.interp(minute_of_year, table['minute_of_year'].to_numpy(), table['DNI'].to_numpy(dtype = float)))
 
 if DNI_MODEL not in ('clearsky', 'measured'):
     raise ValueError(f"DNI_MODEL = '{DNI_MODEL}', choose 'clearsky' or 'measured'")
-dni_at = dni_measured if DNI_MODEL == 'measured' else dni_clearsky                               # (day, solar hour, sun_el) -> W/m2; the environment calls this
-DNI_LABEL = f'measured DNI {WEATHER_YEAR}' if DNI_MODEL == 'measured' else 'clear-sky DNI'      # For plot titles
-DNI_TAG = f'measured{WEATHER_YEAR}' if DNI_MODEL == 'measured' else 'clearsky'                   # For output file names
+dni_at = dni_measured if DNI_MODEL == 'measured' else dni_clearsky                               # (day, solar hour, sun_el, year) -> W/m2; the environment calls this
+DNI_LABEL = 'measured DNI' if DNI_MODEL == 'measured' else 'clear-sky DNI'                        # For plot titles
+DNI_TAG = 'measured' if DNI_MODEL == 'measured' else 'clearsky'                                   # For output file names
 
 
 #------------------------------------------------------------------------------

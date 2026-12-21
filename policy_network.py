@@ -4,6 +4,7 @@ import torch.nn as nn
 from torch.distributions import Categorical
 
 MIRROR_FEATURES = 3     # Observation numbers per heliostat, in this order: aim dx, aim dv, standby flag (AimingEnv._obs)
+FLOW_FLAG = -8          # Where the flow flag sits in the observation, counted from the end: [flag, clear-sky DNI, 6 DNI readings] (AimingEnv._obs)
 
 
 #--- Linear layers with an activation between them and none after the last
@@ -34,12 +35,16 @@ class HeliostatPolicy(nn.Module):
         self.plant_net = nn.Sequential(mlp([n_plant, embed]), nn.Tanh())         # [hour, sun, DNI, power, peak flux, intercept, efficiencies, T out, walls, SNOUT panels, column T's] -> g
         self.gru = nn.GRUCell(2 * embed, hidden)                                 # Memory over [mean_i e_i, g], carried between steps
         self.actor = mlp([embed + hidden, embed, n_points])                      # logits_i = head([e_i, h]): n categorical distributions of n_points
+        self.actor_stopped = mlp([embed + hidden, embed, n_points])              # A second head, for the steps where the flow cannot run (flow flag 0). It starts untrained, so there every
+                                                                                 # action is tried, standby at 1 in n_points, as in a new training; the first head keeps the trained aiming
+        self.register_buffer('two_heads', torch.tensor(0.0))                     # 1 = the second head is in use (train_ppo sets it; saved with the policy). 0 = one head for every step,
+                                                                                 # which is how a checkpoint from before (up to gpu_06) loads and acts
 
         #--- Critic: its own encoders, no memory. Sharing the actor's mirror network wipes out the per-mirror features the actor needs (tested: no learning)
         self.critic_mirror_net = nn.Sequential(mlp([MIRROR_FEATURES + 4, embed, embed]), nn.Tanh())
         self.critic_plant_net = nn.Sequential(mlp([n_plant, embed]), nn.Tanh())
         self.critic = mlp([2 * embed, embed, 1])                                 # value = v([mean_i e'_i, g'])
-        for layer in (self.actor[-1], self.critic[-1]):
+        for layer in (self.actor[-1], self.actor_stopped[-1], self.critic[-1]):
             layer.weight.data.mul_(0.01)                                         # Small initial logits: near-uniform start
         return
 
@@ -61,7 +66,11 @@ class HeliostatPolicy(nn.Module):
         pooled = embeddings.mean(dim = 1)                                      # Order-free summary of the field
         hidden = self.gru(torch.cat([pooled, self.plant_net(plant)], dim = 1), hidden * mask.unsqueeze(1))
         context = hidden.unsqueeze(1).expand(-1, self.n, -1)
-        logits = self.actor(torch.cat([embeddings, context], dim = 2))         # (B, n, n_points)
+        head_in = torch.cat([embeddings, context], dim = 2)
+        logits = self.actor(head_in)                                           # (B, n, n_points)
+        if self.two_heads > 0.5:
+            can_run = (obs[:, FLOW_FLAG] > 0.5).view(-1, 1, 1)                 # (B, 1, 1): the flow flag of each environment
+            logits = torch.where(can_run, logits, self.actor_stopped(head_in)) # Flow stopped or coming back: the second head decides
         critic_pooled = self.critic_mirror_net(mirror_in).mean(dim = 1)
         value = self.critic(torch.cat([critic_pooled, self.critic_plant_net(plant)], dim = 1)).squeeze(1)   # (B,)
         return logits, value, hidden

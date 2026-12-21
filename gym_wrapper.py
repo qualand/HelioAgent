@@ -29,6 +29,8 @@ class HelioAimingGym(gym.Env):
             [3000.0, 1500.0, 1.0, 1.0, 1000.0, 1200.0],        # Power kW, peak flux kW/m2, intercept, thermal efficiency, particle out C, receiver wall C
             np.full(n_panels, 1200.0),                         # SNOUT wall maximum per panel, C
             np.full(n_columns, 1000.0),                        # Outlet temperature per curtain column, C
+            [1.0, 1000.0],                                     # Flow on or off, clear-sky DNI
+            np.full(self.env.dni_history_steps, 1000.0),       # Measured DNI of the last steps
         ]).astype(np.float32)
         self.observation_space = spaces.Box(-10.0, 10.0, shape = self.scale.shape, dtype = np.float32)   # Scaled values sit within about -1..3
 
@@ -43,11 +45,11 @@ class HelioAimingGym(gym.Env):
         self.metrics = self.env.last
         return obs / self.scale, {}
 
-    #--- Step: terminated = a wall crossed the limit (failure, penalty applied); truncated = sun down or time up
+    #--- Step: terminated = a wall crossed the limit, the bare back wall included (failure, penalty applied); truncated = sun down or time up
     def step(self, action):
         obs, reward, done, metrics = self.env.step(np.asarray(action, dtype = int))
         self.metrics = metrics
-        terminated = bool(done and metrics['why'] == 'wall_over_temp')
+        terminated = bool(done and metrics['why'] in ('wall_over_temp', 'back_wall_over_temp'))
         truncated = bool(done and not terminated)
         if terminated:
             reward -= self.shutdown_penalty

@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 from pysoltrace import Point, dot_h, api as STAPIv2, math_utils, soltrace_structs as structs
 from pysoltrace.legacy import legacy
+from pysoltrace.api.dll import find_dll
 
 RUNNER = 'optix'                                                      # The engine every trace uses: 'optix' (GPU), 'embree' or 'native' (CPU). Change it here only.
 RUNNERS = dict(native = 0, optix = 1, embree = 2)
@@ -23,9 +24,12 @@ class SolTrace(legacy):
         self.stage_number = None
 
     def run(self, seed = -1, as_power_tower = False, nthread = 1, thread_id = 0, no_callback = False, **unused):
-        if self.stapi is not None:
-            self.stapi.free()
-        self.stapi = STAPIv2(testing = True)
+        if self.stapi is None:
+            self.stapi = STAPIv2(testing = True, benchmarking = True)   # One DLL load and one context for the life of this object; benchmarking only silences reset()'s print.
+        else:                                                            # A new context per trace registered the DLL folder with Windows every time and failed after ~350 traces (WinError 206)
+            self.stapi.reset()                                           # Fresh scene, runner and results in the same context
+            pdll, pcxt, check = self.stapi.sneak()
+            check(pdll.st_locate_context(pcxt, bytes(find_dll().parent)))   # reset also forgets where the PTX files are
         if seed < 0:
             seed = random.randint(1, int(1e9))
         self._create(as_power_tower, seed)
