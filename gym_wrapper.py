@@ -45,11 +45,11 @@ class HelioAimingGym(gym.Env):
         self.metrics = self.env.last
         return obs / self.scale, {}
 
-    #--- Step: terminated = a wall crossed the limit, the bare back wall included (failure, penalty applied); truncated = sun down or time up
+    #--- Step: terminated = the episode ended because a wall crossed its limit (failure, penalty applied); truncated = sun down or time up
     def step(self, action):
         obs, reward, done, metrics = self.env.step(np.asarray(action, dtype = int))
         self.metrics = metrics
-        terminated = bool(done and metrics['why'] in ('wall_over_temp', 'back_wall_over_temp'))
+        terminated = bool(done and metrics['why'] == metrics['over_temp'])                 # why is the over-temperature reason only when it ended the episode (AimingEnv.over_temp_stops)
         truncated = bool(done and not terminated)
         if terminated:
             reward -= self.shutdown_penalty

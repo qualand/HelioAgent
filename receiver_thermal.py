@@ -31,14 +31,15 @@ G3P3_RECEIVER = dict(
 )
 
 class ReceiverThermal:
-    def __init__(self, params=None, min_outlet_c=700.0, restart_minutes=5.0, min_power_kw=250.0):
+    def __init__(self, params=None, min_outlet_c=700.0, restart_minutes=1.0, min_power_kw=250.0):
         self.receiver = Falling_Particle_Receiver({**G3P3_RECEIVER, **(params or {})})
         self.min_outlet_c = min_outlet_c    # The particle flow runs only while the outlet reaches this temperature (C). Under it the flow is stopped for the step:
                                             # no curtain, mass_flow = 0. The controller first lowers the flow to hold Tpout_target; under about 900 kW on the curtain
                                             # it no longer can, and the outlet crosses 700 C near 650 kW. This is the only flow rule: nothing looks at the DNI
-        self.restart_minutes = restart_minutes   # Time the flow stays off after it stops (min), whatever the sun does: a sun that returns in that time lands on
-                                            # the bare back wall. After it the flow runs again in the first step whose light is enough for min_outlet_c.
-                                            # 5 = one training step; 0 = no time off. Assumed, to confirm with Bill
+        self.restart_minutes = restart_minutes   # Time the curtain takes to come back after a stop (min), counted from the start of the step after the stop, whatever
+                                            # the sun does: a sun that returns in that time lands on the bare back wall. Shorter than a step: the curtain is off for
+                                            # that part of the step and runs for the rest, if the light of the step is enough for min_outlet_c.
+                                            # 1 min from Dec 22; 5 = one whole training step off (up to gpu_07); 0 = no time off
         self.min_power_kw = min_power_kw    # Curtain power (kW) under which the model is not solved: the outlet would be near 560 C, far under min_outlet_c.
                                             # It saves time and decides nothing
         self.running = True                 # State: the flow ran in the last step. start() sets it when an episode begins
@@ -49,9 +50,9 @@ class ReceiverThermal:
     def start(self, running):
         self.running, self.hold_s = running, 0.0
 
-    #--- The flow is stopped: no curtain, nothing reaches the particles. outlet_reachable_c keeps the outlet the light of the step could have given.
-    #    A stop (the flow ran in the last step) starts the time off; a step with the flow already stopped uses it up.
-    #    flow_ready = 0 while the coming step is still inside the time off, 1 when the flow can run in it if the light is enough
+    #--- The flow is stopped for the whole step: no curtain, nothing reaches the particles. outlet_reachable_c keeps the outlet the light of the step
+    #    could have given. A stop (the flow ran in the last step) starts the time off; a step with the flow already stopped uses it up.
+    #    flow_ready = 0 while the coming step still begins inside the time off, 1 when the flow can run from its first second if the light is enough
     def stopped(self, incident_kw, ambient_c, outlet_reachable_c, dt_s):
         inlet_c = self.receiver.Tpin - 273.15
         self.hold_s = self.restart_minutes * 60.0 if self.running else max(self.hold_s - dt_s, 0.0)
@@ -59,7 +60,7 @@ class ReceiverThermal:
         return dict(converged=False, incident_kw=incident_kw, particle_kw=0.0, thermal_kw=0.0, efficiency=0.0,
                     mass_flow=0.0, particle_out_c=inlet_c, particle_max_c=inlet_c, wall_max_c=ambient_c,
                     aperture_ir_kw=0.0, aperture_eff_c=ambient_c, outlet_reachable_c=outlet_reachable_c,
-                    flow_ready=float(self.hold_s < 1e-6),
+                    curtain_off_s=dt_s, flow_ready=float(self.hold_s < 1e-6),
                     particle_out_columns_c=np.full(self.receiver.nx, inlet_c))
 
     # curtain_flux: kW/m2, shape (n_height, n_width), row 0 = top of the curtain. dt_s: length of the step, for the time off after a stop
@@ -77,20 +78,23 @@ class ReceiverThermal:
         converged = receiver.simulate()
         results = receiver.results
         outlet_c = float(results['Tpout'] - 273.15)
-        if outlet_c < self.min_outlet_c or self.hold_s > 1e-6:   # No mass flow brings the outlet to its minimum with this light, or the flow is inside its time off after a stop
+        curtain_off_s = min(self.hold_s, dt_s)                   # Part of this step still inside the time off after a stop
+        if outlet_c < self.min_outlet_c or curtain_off_s > dt_s - 1e-6:   # No mass flow brings the outlet to its minimum with this light, or the time off covers the whole step
             return self.stopped(incident_kw, ambient_c, outlet_c, dt_s)
-        self.running = True
+        self.running, self.hold_s = True, 0.0
+        on_share = 1.0 - curtain_off_s / dt_s                    # Share of the step with the curtain running; under 1 only in the step the flow comes back. The energy to the particles scales with it
         ap_area = receiver.ap_height ** 2 * receiver.ap_aspect_ratio
         ir_out_w_m2 = max(results['QIR'], 0.0) * 1e6 / ap_area + 5.6704e-8 * receiver.Tsky ** 4   # IR leaving the cavity through the aperture; QIR is net of the sky's share
         aperture_eff_c = (ir_out_w_m2 / 5.6704e-8) ** 0.25 - 273.15                                 # black body that radiates the same power: what the SNOUT sees
         return dict(converged=bool(converged),
                     incident_kw=float(results['Qinc'] * 1e3),
-                    particle_kw=float(results['Qp'] * 1e3),
-                    thermal_kw=float(results['Qthermal'] * 1e3),
-                    efficiency=float(results['efficiency']),
+                    particle_kw=float(results['Qp'] * 1e3) * on_share,       # Mean over the step, as are thermal_kw and efficiency; the other values are those with the curtain running
+                    thermal_kw=float(results['Qthermal'] * 1e3) * on_share,
+                    efficiency=float(results['efficiency']) * on_share,
                     mass_flow=float(results['mflow']),
                     particle_out_c=outlet_c,
                     outlet_reachable_c=outlet_c,
+                    curtain_off_s=curtain_off_s,
                     flow_ready=1.0,
                     particle_max_c=float(results['Tpmax'] - 273.15),
                     wall_max_c=float(results['Twmax'] - 273.15),
@@ -106,7 +110,7 @@ SIGMA = 5.6704e-8
 #    SNOUT cell (snout_thermal.step, no lateral conduction): rho c delta dT/dt = alpha q - eps sigma (T^4 - Ta^4) - h (T - Ta) - (T - Ta) / r_out.
 #    Wall properties are Janna's cavity wall (wall_solar_absorptivity, wall_emissivity, wall_thickness, wall_k, wall_hext); only the heat capacity,
 #    which a steady-state model does not have, comes from the SNOUT board. Time constant about 3 min. Behind a running curtain the wall is Janna's
-#    cavity wall and this model only follows it.
+#    cavity wall and this model only follows it. The limit on the wall is AimingEnv.back_wall_limit_c.
 class BackWall:
     def __init__(self, board, receiver, h_still_air=5.0):
         self.absorptivity = receiver.wall_solar_absorptivity                        # Janna's cavity wall: 0.2
@@ -117,22 +121,28 @@ class BackWall:
         self.h_conv = h_still_air           # Natural convection inside the cavity (W/m2/K)
         self.temp_k = None                  # Cell temperatures (K), carried between steps
 
-    #--- curtain_on: the flow runs. t_cavity_c: Janna's wall temperature when she solved the step, None when she did not (flow on but too little light):
-    #    the wall then cools behind the curtain from where it was. With the curtain off it takes the aperture flux
-    def step(self, curtain_flux, curtain_on, t_cavity_c, dt_s=60.0, ambient_c=20.0):
+    #--- One step. curtain_off_s: time from the start of the step with the curtain off (ReceiverThermal.step): the whole step while the flow is stopped,
+    #    the restart time in the step the flow comes back, 0 with the flow running. For that long the bare wall takes the aperture flux; for the rest
+    #    of the step it is behind the curtain at Janna's cavity wall temperature, t_cavity_c.
+    #    Returns the hottest cell of the step (back_wall_max_c), the hottest the bare wall got (bare_wall_max_c, nan with no time off) and the share
+    #    of the step with the curtain off (curtain_off)
+    def step(self, curtain_flux, curtain_off_s, t_cavity_c, dt_s=60.0, ambient_c=20.0):
         flux = np.asarray(curtain_flux, dtype=float)
-        if curtain_on and t_cavity_c is not None:                                   # Protected by the curtain: the wall is at Janna's cavity wall temperature
-            self.temp_k = np.full(flux.shape, t_cavity_c + 273.15)
-            return dict(back_wall_max_c=float(t_cavity_c), curtain_off=0.0)
-        if self.temp_k is None or self.temp_k.shape != flux.shape:
-            self.temp_k = np.full(flux.shape, ambient_c + 273.15)
-        t_amb = ambient_c + 273.15
-        absorbed = 0.0 if curtain_on else self.absorptivity * flux * 1e3            # W/m2; behind a curtain with no light the wall only cools
-        n_sub = max(int(round(dt_s / self.sub_step_s)), 1)
-        dt = dt_s / n_sub
-        temp = self.temp_k
-        for _ in range(n_sub):
-            loss = self.emissivity * SIGMA * (temp ** 4 - t_amb ** 4) + self.h_conv * (temp - t_amb) + (temp - t_amb) / self.r_out
-            temp = temp + dt * (absorbed - loss) / self.heat_capacity
-        self.temp_k = temp
-        return dict(back_wall_max_c=float(temp.max() - 273.15), curtain_off=0.0 if curtain_on else 1.0)
+        bare_wall_max_c = float('nan')
+        if curtain_off_s > 0.0:                                                     # Curtain off: the wall heats or cools under the aperture flux
+            if self.temp_k is None or self.temp_k.shape != flux.shape:
+                self.temp_k = np.full(flux.shape, ambient_c + 273.15)
+            t_amb = ambient_c + 273.15
+            absorbed = self.absorptivity * flux * 1e3                               # W/m2
+            n_sub = max(int(round(curtain_off_s / self.sub_step_s)), 1)
+            dt = curtain_off_s / n_sub
+            temp = self.temp_k
+            for _ in range(n_sub):
+                loss = self.emissivity * SIGMA * (temp ** 4 - t_amb ** 4) + self.h_conv * (temp - t_amb) + (temp - t_amb) / self.r_out
+                temp = temp + dt * (absorbed - loss) / self.heat_capacity
+            self.temp_k = temp
+            bare_wall_max_c = float(temp.max() - 273.15)                            # The flux is constant over the step, so every cell is hottest (heating) at the end of the time off
+        if curtain_off_s >= dt_s:
+            return dict(back_wall_max_c=bare_wall_max_c, bare_wall_max_c=bare_wall_max_c, curtain_off=1.0)
+        self.temp_k = np.full(flux.shape, t_cavity_c + 273.15)                      # Curtain running for the rest of the step: the wall is at Janna's cavity wall temperature
+        return dict(back_wall_max_c=float(np.nanmax([bare_wall_max_c, t_cavity_c])), bare_wall_max_c=bare_wall_max_c, curtain_off=curtain_off_s / dt_s)

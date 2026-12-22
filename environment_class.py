@@ -6,7 +6,7 @@ from reward import score, WEIGHTS
 
 class AimingEnv:
     def __init__(self, dt_min = 1.0, slew_mrad_s = 1.3, nray = 1e6, episode_minutes = 120, sun_min_el = 7.0, operating_min_el = 15.0,
-                 wall_limit_c = 1200.0, trace_seed = 123, weights = {}):
+                 wall_limit_c = 1200.0, back_wall_limit_c = 1100.0, trace_seed = 123, weights = {}):
 
         #--- Plant, built once (the slow part, never repeated)
         self.field, self.PT = build_field()         # Heliostat field, receiver, SNOUT and the SolTrace scene
@@ -35,19 +35,23 @@ class AimingEnv:
         self.operating_min_el = operating_min_el    # Degrees; regular operation = sun at least this high, no startup or shutdown
 
         #--- Safety and reward
-        self.wall_limit_c = wall_limit_c            # RSLE-57 limit (C) on the receiver walls and the SNOUT: the episode stops above it; the damage term is 1 there
-        self.weights = {**WEIGHTS, **weights, 'wall_limit_c': wall_limit_c}   # Reward constants live in reward.WEIGHTS; `weights` overrides them for one experiment
+        self.wall_limit_c = wall_limit_c            # RSLE-57 limit (C) on the SNOUT: the plant trips above it; the SNOUT damage term is 1 there
+        self.back_wall_limit_c = back_wall_limit_c  # Limit (C) on the cavity back wall, behind the running curtain and bare: the plant trips above it; the bare-wall damage term is 1 there.
+                                                    # 1100 from Dec 22, the only place it is set (before, the wall shared the 1200 of the SNOUT). Behind a thin curtain, with 700 to
+                                                    # 1,250 kW on it, Janna's wall is at 1100 to 1180 C: with this limit the plant cannot run on weak light, and parking part of the
+                                                    # field does not help there (less light, thinner curtain, hotter wall)
+        self.over_temp_stops = True                 # A wall over its limit ends the episode with the shutdown penalty (training). False: the step is marked in
+                                                    # metrics['over_temp'] and the day goes on, so a whole day can be evaluated (evaluate_day)
+        self.weights = {**WEIGHTS, **weights, 'wall_limit_c': wall_limit_c, 'back_wall_limit_c': back_wall_limit_c}   # Reward constants live in reward.WEIGHTS; `weights` overrides them for one experiment
 
         #--- Operating rule under clouds. The particle flow runs in a step when the light of that step brings the outlet to the receiver's minimum
         #    temperature (receiver_thermal.ReceiverThermal.min_outlet_c, 700 C) and stops otherwise, in the same step. Nothing looks at the DNI.
-        #    After a stop the flow stays off for its restart time (ReceiverThermal.restart_minutes, 5 min) whatever the sun does; after that it
-        #    runs again in the first step whose light is enough. An episode that begins the day has no time off pending.
-        #    While the flow is stopped the curtain is gone and light through the aperture heats the bare back wall (receiver_thermal.BackWall): the
-        #    damage term, the observation and the 1200 C limit see it. Strong sun on a bare wall can only happen in the time off after a stop (with
-        #    enough light the flow runs otherwise), so that is the step where part of the field has to park. Parking and coming back are charged
-        #    like any other aim-point move
-        self.back_wall_stops = True                 # A bare back wall over the limit ends the episode like a SNOUT trip. False: it only pays
-                                                    # the damage term (capped at 1 per step) and the episode goes on
+        #    After a stop the curtain takes its restart time to come back (ReceiverThermal.restart_minutes, 1 min) whatever the sun does: in the step
+        #    after the stop it is off for the first minute and runs for the rest if the light is enough. An episode that begins the day has no time
+        #    off pending. While the curtain is off, light through the aperture heats the bare back wall (receiver_thermal.BackWall): the damage term,
+        #    the observation and back_wall_limit_c see it. Strong sun on a bare wall can only happen in that restart time (with enough light the
+        #    flow runs otherwise), so that is the step where part of the field may have to park. Parking and coming back are charged like any
+        #    other long aim-point move
         self.dni_history_steps = 6                  # DNI of the last steps in the observation (30 min at 5 min), oldest first: a cloud edge shows up as a trend
 
         #--- State: what the environment remembers between steps, filled by reset(), changed by step()
@@ -133,9 +137,10 @@ class AimingEnv:
 
         metrics = self._metrics(res, flux, el)
         self.last = metrics
-        done, why = self._terminal(metrics)
+        over_temp = self._over_temperature(metrics)
+        done, why = self._terminal(metrics, over_temp)
         reward, terms = score(metrics, **self.weights)
-        metrics.update(terms, reward = reward, why = why)      # The per-heliostat credit is added by gym_wrapper, which also knows the shutdown penalty
+        metrics.update(terms, reward = reward, why = why, over_temp = over_temp)   # The per-heliostat credit is added by gym_wrapper, which also knows the shutdown penalty
         self._after_trace(metrics)                             # The DNI just seen goes into the history
         return self._obs(), reward, done, metrics
 
@@ -192,8 +197,9 @@ class AimingEnv:
             year = self.year,
             receiver_on = float(self.receiver_on),                           # 1 = the particle flow ran this step
             flow_ready = float(self.flow_ready),                             # 1 = the flow can run in the coming step; 0 = that step is inside the time off after a stop
-            curtain_off = res['curtain_off'],                                # 1 = the flow was stopped this step: the back wall took the aperture flux
-            back_wall_c = res['back_wall_max_c'],                            # Hottest back-wall cell (Janna's cavity wall while the curtain runs)
+            curtain_off = res['curtain_off'],                                # Share of the step with the curtain off: 1 = flow stopped, 0.2 = the restart minute of a 5 min step, 0 = flow running
+            back_wall_c = res['back_wall_max_c'],                            # Hottest back-wall cell of the step, bare or behind the curtain
+            bare_wall_c = res['bare_wall_max_c'],                            # Hottest the bare back wall got while the curtain was off; nan in a step with the curtain always on
             incident_kw = res['incident_kw'],                                # Light through the aperture onto the curtain plane, flow running or not
             particle_out_c = res['particle_out_c'],
             outlet_reachable_c = res['outlet_reachable_c'],                  # Outlet the light of this step could give; under the receiver's minimum (700 C) the flow is stopped
@@ -203,7 +209,7 @@ class AimingEnv:
             mass_flow = res['mass_flow'],                                    # kg/s the controller chose to hold 775 C
             particle_kw = res['particle_kw'],                                # Power that went into the particles
             thermal_efficiency = res['efficiency'],                          # particle_kw / curtain power, from Janna's model
-            wall_max_c = res['wall_max_c'],                                  # Receiver cavity walls
+            wall_max_c = res['wall_max_c'],                                  # Janna's hottest cavity wall behind the running curtain; the bare back wall in a step with no curtain
             snout_wall_max_c = res['SNOUT wall T max upper (C)'],            # max over all SNOUT cells of T + dT (dT = ray-count uncertainty of that cell): the limit, the damage term and the observation use it
             snout_wall_max_measured_c = res['SNOUT wall T max (C)'],         # max over cells of T alone, for the record
             snout_wall_max_uncertainty_c = res['SNOUT T max uncertainty (C)'],   # dT of the cell that sets snout_wall_max_c
@@ -225,7 +231,7 @@ class AimingEnv:
 
     #--- Observation: clock and sun, then 3 numbers per heliostat, then the plant state
     #    Per heliostat: (dx, dv) of its menu point and a standby flag; a standby mirror shows (0, 0, 1). The policy reads this block by position (policy_network.split).
-    #    Plant: power, peak flux, intercept, thermal efficiency, particle outlet, receiver wall maximum, the four SNOUT panel maxima, the five column temperatures,
+    #    Plant: power, peak flux, intercept, thermal efficiency, particle outlet, hottest back wall of the step, the four SNOUT panel maxima, the five column temperatures,
     #    then the weather block: whether the flow can run in the coming step, clear-sky DNI of the minute, and the DNI of the last steps (new features go at the end:
     #    train_ppo --init-from pads an older checkpoint with zero weights for them)
     def _obs(self):
@@ -235,19 +241,27 @@ class AimingEnv:
         return np.concatenate([
             [self.hour, az, el, self.dni],            # Clock, sun, DNI
             per_mirror.ravel(),                       # dx, dv, standby for every heliostat
-            [m['power_kw'], m['peak_kw_m2'], m['intercept'], m['thermal_efficiency'], m['particle_out_c'], m['wall_max_c']],
+            [m['power_kw'], m['peak_kw_m2'], m['intercept'], m['thermal_efficiency'], m['particle_out_c'], m['back_wall_c']],
             m['snout_panel_max_c'],                   # Top, bottom, east, west: which SNOUT wall is getting hot
             m['particle_out_columns_c'],              # Outlet temperature per curtain column
-            [float(self.flow_ready), self.dni_clear],    # The flow can run in the coming step; what a clear sky would give now
+            [float(self.flow_ready), self.dni_clear],    # The flow can run from the start of the coming step (0 = that step begins with the restart time); what a clear sky would give now
             self.dni_history,                         # Measured DNI of the last steps, oldest first
         ]).astype(np.float32)
 
-    #--- Terminal check: a wall over the limit (the bare back wall only if back_wall_stops), sun down, or time up
-    def _terminal(self, m):
-        if m['snout_wall_max_c'] > self.wall_limit_c or (m['wall_max_c'] > self.wall_limit_c and not m['curtain_off']):
-            return True, 'wall_over_temp'
-        if m['curtain_off'] and m['wall_max_c'] > self.wall_limit_c and self.back_wall_stops:
-            return True, 'back_wall_over_temp'
+    #--- Which wall is over its limit in this step, '' when none: the SNOUT, the bare back wall (curtain off), or the back wall behind the running curtain
+    def _over_temperature(self, m):
+        if m['snout_wall_max_c'] > self.wall_limit_c:
+            return 'wall_over_temp'
+        if m['curtain_off'] > 0.0 and m['bare_wall_c'] > self.back_wall_limit_c:
+            return 'back_wall_over_temp'
+        if m['curtain_off'] < 1.0 and m['wall_max_c'] > self.back_wall_limit_c:
+            return 'back_wall_over_temp_curtain_on'
+        return ''
+
+    #--- Terminal check: a wall over its limit (if over_temp_stops), sun down, or time up
+    def _terminal(self, m, over_temp):
+        if over_temp and self.over_temp_stops:
+            return True, over_temp
         if m['sun_el'] < self.sun_min_el:
             return True, 'sun_down'
         if self.minute >= self.episode_minutes:

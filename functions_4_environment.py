@@ -132,8 +132,8 @@ def heliostat_rays(PT, field, n_columns = 5, hot_band_m = 0.10):
 
 #--- Ray trace: one sun position in, flux and temperatures out. No decisions here.
 #    The receiver stops its own flow when the outlet stays under its minimum, and takes its restart time to bring it back (ReceiverThermal.min_outlet_c,
-#    restart_minutes): it then returns zeros, mass_flow = 0, and the light through the aperture (incident_kw) lands on the bare back wall, whose
-#    temperature then replaces Janna's wall_max_c
+#    restart_minutes). While the curtain is off (curtain_off_s: the whole step, or the restart time at its start) the light through the aperture
+#    (incident_kw) lands on the bare back wall; in a step with no curtain at all the receiver returns zeros and the bare wall replaces Janna's wall_max_c
 def trace(PT, field, sun_az, sun_el, nray = 1e5, dni = 950, dt_s = 60.0, seed = 123):
     for h in field.heliostats:
         h.update_geometry(PT, sun_az, sun_el, verify = False)            # Point every mirror at its aim point (no facet self-check, no .stinput file: slow)
@@ -146,10 +146,9 @@ def trace(PT, field, sun_az, sun_el, nray = 1e5, dni = 950, dt_s = 60.0, seed = 
 
     flux = curtain_flux(PT, field.curtain, n_height = 25, n_width = 25)   # 25 x 25 flux map on the curtain (kW/m2)
     res.update(field.thermal.step(flux, dt_s = dt_s))                      # Receiver: particle temperatures, mass flow, walls; zeros while the flow is stopped or coming back
-    flow_on = res['mass_flow'] > 0.0
-    res.update(field.back_wall.step(flux, flow_on, t_cavity_c = res['wall_max_c'], dt_s = dt_s))   # Flow stopped: the curtain is gone and the back wall takes the aperture flux
-    if not flow_on:
-        res['wall_max_c'] = res['back_wall_max_c']                         # The hottest cavity wall is then the back wall as followed here: the limit, the observation and the damage term see it
+    res.update(field.back_wall.step(flux, res['curtain_off_s'], t_cavity_c = res['wall_max_c'], dt_s = dt_s))   # While the curtain is off the back wall takes the aperture flux; behind the curtain it is Janna's wall
+    if res['curtain_off'] >= 1.0:
+        res['wall_max_c'] = res['back_wall_max_c']                         # No curtain in the whole step: the hottest cavity wall is the bare back wall as followed here
 
     if field.snout is not None:
         res.update(field.snout_thermal.step(snout_power_maps(PT, field), t_aperture_c = res['aperture_eff_c'], dt_s = dt_s, power_per_ray = PT.powerperray))   # SNOUT walls one step on; the cavity seen through the aperture radiates Janna's QIR

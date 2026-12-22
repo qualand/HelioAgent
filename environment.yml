@@ -1,0 +1,15 @@
+name: helioagent
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - numpy
+  - pandas
+  - matplotlib
+  - pip
+  - pip:
+      - torch
+      - gymnasium
+      - colorama    # asked for by pysoltrace
+      - orjson      # asked for by pysoltrace
+# pysoltrace and nvsoltrace are installed afterwards from their wheels (Windows: soltrace_wheels/; Linux: a build made on the HPC)
